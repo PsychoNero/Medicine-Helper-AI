@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Medicine Chat</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 700px; margin: auto; padding: 16px; }
+  input, button { font: inherit; padding: 8px; margin: 4px 0; }
+  input { width: 100%; box-sizing: border-box; }
+  pre { font: inherit; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h2>Medicine Chat</h2>
+
+<input type="password" id="token" placeholder="GitHub token (only for sync)">
+<button id="syncBtn">Sync data</button>
+
+<input id="q" placeholder="Medicine name, ingredient or condition">
+<button id="askBtn">Ask</button>
+
+<pre id="out"></pre>
+
+<script>
+const URL_DATA = 'https://api.github.com/repos/PsychoNero/Medicines/contents/Capital%20Medicine%20Data.json';
+const MODEL = 'hf.co/unsloth/medgemma-1.5-4b-it-GGUF:Q4_K_M';
+const $ = id => document.getElementById(id);
+const show = text => $('out').textContent = text;
+
+let data = JSON.parse(localStorage.getItem('meds') || '[]');
+show(data.length ? data.length + ' records ready' : 'No data yet. Press Sync data.');
+
+async function sync() {
+  show('Syncing...');
+  const token = $('token').value.trim();
+  try {
+    const res = await fetch(URL_DATA, {
+      headers: {
+        Accept: 'application/vnd.github.raw+json',
+        ...(token && { Authorization: 'Bearer ' + token })
+      }
+    });
+    if (!res.ok) throw new Error('GitHub ' + res.status);
+    data = await res.json();
+    localStorage.setItem('meds', JSON.stringify(data));
+    $('token').value = '';
+    show(data.length + ' records synced');
+  } catch (e) {
+    show('Sync failed: ' + e.message);
+  }
+}
+
+async function model(system, user) {
+  const res = await fetch('http://localhost:11434/api/chat', {
+    method: 'POST',
+    body: JSON.stringify({
+      model: MODEL,
+      stream: false,
+      options: { temperature: 0 },
+      messages: [
+        { role: 'system', content: system + ' Do not explain your reasoning. Write ANSWER: and then only the answer.' },
+        { role: 'user', content: user }
+      ]
+    })
+  });
+  if (!res.ok) throw new Error('Ollama ' + res.status);
+  const text = (await res.json()).message.content;
+  return text.split(/<unused95>|ANSWER:/).pop().trim();
+}
+
+function search(question, ingredients) {
+  const q = ' ' + question.toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ';
+  return data.filter(r => {
+    const name = String(r.Name || '').toLowerCase().split(/[^a-z0-9]+/)[0];
+    const parts = String(r.Composition || '').toLowerCase().split('+').map(p => p.trim());
+    return (name.length > 2 && q.includes(' ' + name + ' ')) ||
+      parts.some(p => (p.length > 3 && q.includes(p)) || ingredients.some(i => p.includes(i)));
+  });
+}
+
+async function ask() {
+  const question = $('q').value.trim();
+  if (!question) return;
+  if (!data.length) return show('No data yet. Press Sync data.');
+  $('askBtn').disabled = true;
+  try {
+    show('Step 1 of 2: finding ingredients...');
+    const reply = await model(
+      'List the generic names of active ingredients relevant to the question, separated by commas. If none, write NONE.',
+      question
+    );
+    const ingredients = reply.toLowerCase().split(/[,\n]/)
+      .map(s => s.replace(/\(.*?\)|[^a-z -]/g, '').replace(/^[ -]+|[ -]+$/g, ''))
+      .filter(s => s.length > 3 && s !== 'none');
+
+    const hits = search(question, ingredients);
+    const list = hits.slice(0, 30).map(r => `- ${r.Name} (${r.Position}): ${r.Composition}`).join('\n');
+
+    show('Step 2 of 2: writing answer...');
+    const answer = await model(
+      'You help pharmacy staff. Answer briefly. Only name brands that appear in these records. Mention important cautions.\nRecords:\n' + (list || 'No matches'),
+      question
+    );
+
+    show(answer +
+      '\n\nIn your data (' + hits.length + ' matches):\n' + (list || 'None') +
+      '\n\nConfirm with a pharmacist or doctor before giving any medicine.');
+  } catch (e) {
+    show('Error: ' + e.message);
+  } finally {
+    $('askBtn').disabled = false;
+  }
+}
+
+$('syncBtn').onclick = sync;
+$('askBtn').onclick = ask;
+$('q').onkeydown = e => { if (e.key === 'Enter' && !$('askBtn').disabled) ask(); };
+</script>
+</body>
+</html>
